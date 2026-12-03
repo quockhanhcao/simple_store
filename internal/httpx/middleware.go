@@ -42,7 +42,7 @@ func Recover(logger *slog.Logger) Middleware {
 				w.Header().Set("Connection", "close")
 				WriteError(w, http.StatusInternalServerError, "internal", "An unexpected error occurred.")
 			}()
-			next.ServeHTTP(w, r)
+			next.ServeHTTP(rec, r)
 		})
 	}
 }
@@ -106,7 +106,7 @@ func AccessLog(logger *slog.Logger) Middleware {
 			completed := false
 			defer func() {
 				status := rec.status
-				if status == 0 {
+				if status == 0 && completed {
 					status = http.StatusOK
 				}
 				logger.Info("request", "method", r.Method, "path", r.URL.Path, "status", rec.status, "bytes", rec.bytes, "duration", time.Since(start), "aborted", !completed, "request_id", RequestIDFrom(r.Context()))

@@ -13,6 +13,8 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/alexedwards/scs/v2/memstore"
+	"github.com/quockhanhcao/simple_store/internal/cart"
 	"github.com/quockhanhcao/simple_store/internal/catalog"
 	"github.com/quockhanhcao/simple_store/internal/config"
 	"github.com/quockhanhcao/simple_store/internal/database"
@@ -55,11 +57,19 @@ func run(
 	queries := sqlcdb.New(pool)
 	catalogSvc := catalog.NewService(queries)
 
+	// build session manager
+	store := memstore.New()
+	defer store.StopCleanup()
+	sessions := NewSessionManager(logger, store)
+	cartSvc := cart.NewService(sessions, catalogSvc)
+
 	// handler
 	srv := NewHandler(
 		logger,
 		cfg,
 		catalogSvc,
+		cartSvc,
+		sessions,
 	)
 	//server
 	httpServer := &http.Server{
