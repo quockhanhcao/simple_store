@@ -1,3 +1,4 @@
+// Package config turns environment variables into a validated Config.
 package config
 
 import (
@@ -5,79 +6,89 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
-
-	"github.com/quockhanhcao/simple_store/internal/platform"
 )
 
 type Config struct {
-	Env         string
-	HTTPAddr    string
-	DatabaseURL string
-	LogFormat   string
+	Env         string // "Production" (default) | "Development" | "Staging"
+	DatabaseURL string // required
+	LogFormat   string // "text" (default) | "json"
 	LogLevel    slog.Level
+	StoreAddr   string // default ":5200"
+	AdminAddr   string // default ":5194"
 }
 
-func Load(getenv func(string) string, defaultAddr string) (*Config, error) {
-	cfg := Config{}
+const (
+	defaultStoreAddr = ":5200"
+	defaultAdminAddr = ":5194"
+)
 
-	errs := []error{}
-	dbURL := getenv("DATABASE_URL")
+// Load reads the configuration through getenv (os.Getenv in main, a map in tests).
+// It collects every problem and reports them together, so a broken .env is fixed in one pass.
+func Load(getenv func(string) string) (*Config, error) {
+	var errs []error
+
+	// The URL is used exactly as given: user names, passwords and database names are case-sensitive.
+	dbURL := strings.TrimSpace(getenv("DATABASE_URL"))
 	if dbURL == "" {
 		errs = append(errs, errors.New("DATABASE_URL is required"))
 	}
-	httpAddr := getenv("HTTP_ADDR")
-	if httpAddr == "" {
-		httpAddr = defaultAddr
-	}
 
-	var logFormat string
-	parsedFormat := strings.ToLower(getenv("LOG_FORMAT"))
-	switch parsedFormat {
-	case "":
-		logFormat = "text"
-	case "json":
-		logFormat = "json"
-	case "text":
-		logFormat = "text"
-	default:
-		errs = append(errs, fmt.Errorf("LOG_FORMAT must be \"text\" or \"json\", got %q", getenv("LOG_FORMAT")))
-	}
-
-	logLevel := getenv("LOG_LEVEL")
-	if logLevel == "" {
-		logLevel = "info"
-	}
-	parsedLogLvl, err := platform.ParseLogLevel(logLevel)
-	if err != nil {
-		errs = append(errs, err)
-	}
 	var env string
-	parsedEnv := strings.ToLower(getenv("APP_ENV"))
-	switch parsedEnv {
-	case "":
-		env = "Production"
-	case "production":
+	switch strings.ToLower(getenv("APP_ENV")) {
+	case "", "production":
 		env = "Production"
 	case "development":
 		env = "Development"
 	case "staging":
 		env = "Staging"
 	default:
-		// Deliberately stricter than ASP.NET (which accepts any name) to catch typos.
-		errs = append(errs, fmt.Errorf("APP_ENV must be \"Production\", \"Development\" or \"Staging\", got %q", getenv("APP_ENV")))
+		errs = append(errs, fmt.Errorf(`APP_ENV must be "Production", "Development" or "Staging", got %q`, getenv("APP_ENV")))
 	}
+
+	var logFormat string
+	switch strings.ToLower(getenv("LOG_FORMAT")) {
+	case "", "text":
+		logFormat = "text"
+	case "json":
+		logFormat = "json"
+	default:
+		errs = append(errs, fmt.Errorf(`LOG_FORMAT must be "text" or "json", got %q`, getenv("LOG_FORMAT")))
+	}
+
+	logLevel, err := parseLogLevel(getenv("LOG_LEVEL"))
+	if err != nil {
+		errs = append(errs, err)
+	}
+
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
 	}
-
-	cfg.HTTPAddr = httpAddr
-	cfg.DatabaseURL = dbURL
-	cfg.LogFormat = logFormat
-	cfg.LogLevel = parsedLogLvl
-	cfg.Env = env
-	return &cfg, nil
+	return &Config{
+		Env:         env,
+		DatabaseURL: dbURL,
+		LogFormat:   logFormat,
+		LogLevel:    logLevel,
+		StoreAddr:   orDefault(getenv("STORE_ADDR"), defaultStoreAddr),
+		AdminAddr:   orDefault(getenv("ADMIN_ADDR"), defaultAdminAddr),
+	}, nil
 }
 
-func (c *Config) IsDevelopment() bool {
-	return strings.EqualFold(c.Env, "Development")
+func (c *Config) IsDevelopment() bool { return c.Env == "Development" }
+
+func parseLogLevel(s string) (slog.Level, error) {
+	if s == "" {
+		return slog.LevelInfo, nil
+	}
+	var lvl slog.Level
+	if err := lvl.UnmarshalText([]byte(s)); err != nil {
+		return 0, fmt.Errorf("invalid LOG_LEVEL %q: %w", s, err)
+	}
+	return lvl, nil
+}
+
+func orDefault(v, def string) string {
+	if v = strings.TrimSpace(v); v != "" {
+		return v
+	}
+	return def
 }
