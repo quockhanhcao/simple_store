@@ -1,4 +1,4 @@
-.PHONY: run-store run-admin build test vet fmt check clean migrate-create db-up db-down db-reset db-psql
+.PHONY: run-store run-admin build test vet fmt check clean migrate-create db-up db-down db-reset db-psql sqlc sqlc-check
 
 ENV_FILE ?= .env
 MIGRATIONS_DIR ?= ./internal/db/migrations
@@ -57,3 +57,12 @@ db-reset:
 
 db-psql:
 	docker compose exec postgres psql -U postgres -d storedb
+
+# Regenerates internal/db/sqlc from internal/db/queries + migrations.
+sqlc:
+	sqlc generate
+
+# Read-only: fails if the generated code is out of date with the SQL.
+sqlc-check:
+	sqlc diff
+	sqlc vet

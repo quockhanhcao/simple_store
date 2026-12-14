@@ -1,0 +1,41 @@
+# sqlc generates type-safe Go from the SQL in internal/db/queries.
+# Run `make sqlc` after changing a query or a migration; `make sqlc-check` fails if the
+# generated code is stale.
+version: "2"
+sql:
+  - engine: "postgresql"
+    # sqlc reads goose migrations directly and ignores the "-- +goose Down" sections.
+    schema: "internal/db/migrations"
+    queries: "internal/db/queries"
+    gen:
+      go:
+        package: "sqlcdb"
+        out: "internal/db/sqlc"
+        sql_package: "pgx/v5"
+        # JSON tags belong on handler DTOs only.
+        emit_json_tags: false
+        # :many returns [] instead of nil when there are no rows.
+        emit_empty_slices: true
+        # Nullable columns become *string / *int32 instead of pgtype.Text / pgtype.Int4.
+        emit_pointers_for_null_types: true
+        overrides:
+          # numeric(18,2) money: exact decimal, never float64.
+          - db_type: "pg_catalog.numeric"
+            go_type: "github.com/shopspring/decimal.Decimal"
+          - db_type: "pg_catalog.numeric"
+            nullable: true
+            go_type: "github.com/shopspring/decimal.NullDecimal"
+          - db_type: "timestamptz"
+            go_type: "time.Time"
+          - db_type: "timestamptz"
+            nullable: true
+            go_type:
+              import: "time"
+              type: "Time"
+              pointer: true
+
+# Go naming: acronyms keep one case (ImageURL, not ImageUrl).
+overrides:
+  go:
+    rename:
+      image_url: ImageURL
