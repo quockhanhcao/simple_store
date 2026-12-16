@@ -1,0 +1,201 @@
+# Day 2: sqlc, seeding, the catalog end to end, the cart
+
+Goal: the first vertical slice through all three layers (catalog: handler → service → sqlc), idempotent seeding, one shared request binder (400/413/422), and the session-backed cart.
+
+The day is split into 9 rounds. After each round the code builds, `make check` passes, and its section below is filled in.
+
+Every step lists **what we need**, **where it is**, **what to read**, and **how to check it**.
+
+**Changes from the master plan, decided up front**
+- Seed data follows the C# `DbSeeder.cs`. The book is "ASP.NET Core in Action", not v0's renamed one.
+- Passwords use **argon2id** (best practice), not C#'s PBKDF2 Identity v3 format.
+- Money in responses is `httpx.Money` (always 2 decimals, a bare JSON number) instead of the global `decimal.MarshalJSONWithoutQuotes` flag.
+- The cart's session JSON codec lives in `storeapi`, because the session is HTTP state and services carry no JSON tags.
+
+---
+
+## Step 1: sqlc setup and every query
+
+**What we need**
+- `sqlc.yaml` that reads the goose migrations as the schema (sqlc ignores the `-- +goose Down` parts) and the queries from `internal/db/queries`, and generates package `sqlcdb` into `internal/db/sqlc`.
+- Generator options, each with a reason:
+  - `sql_package: pgx/v5`: native pgx, no `database/sql`.
+  - `emit_json_tags: false`: JSON tags belong on handler DTOs only (layer rule 2).
+  - `emit_empty_slices: true`: a `:many` query with no rows returns `[]`, not `nil`.
+  - `emit_pointers_for_null_types: true`: a nullable `text` becomes `*string` instead of `pgtype.Text`.
+- Type overrides:
+  - `numeric` → `decimal.Decimal` (and nullable → `decimal.NullDecimal`). Money is never `float64`.
+  - `timestamptz` → `time.Time` (and nullable → `*time.Time`). The `db_type` is just `timestamptz`; `pg_catalog.timestamptz` doesn't match.
+  - `rename: image_url: ImageURL`, for Go acronym naming.
+- **All** the queries for the whole contract, written now so the data layer can be reviewed as one piece:
+
+| File | Queries | Used on |
+|---|---|---|
+| `catalog.sql` | ListCategories, ListProducts, GetProduct | Day 2 |
+| `seed.sql` | AcquireSeedLock, AnyCategories, AnyProducts, SeedCategory, GetCategoryIDByName, SeedProduct | Day 2 |
+| `users.sql` | GetUserByID, GetUserByNormalizedUserName, GetUserByNormalizedEmail, CreateUser, UpdateUserFullName | Day 2 (seed), Day 3 |
+| `orders.sql` | CreateOrder, CreateOrderItems (`:copyfrom`), ListOrdersByUser, GetOrderForUser, ListOrderItemsByOrderIDs | Day 4 |
+| `passkeys.sql` | ListPasskeysByUser, GetPasskey, CreatePasskey, UpdatePasskeyData, DeletePasskey | Day 6 |
+| `admin.sql` | 7 dashboard queries, category/product CRUD, order list + status, customer list, full name, lockout | Day 5 |
+
+- Query patterns worth knowing:
+  - **`sqlc.narg('x')::int IS NULL OR col = sqlc.narg('x')::int`**: an optional filter. `narg` = nullable arg, so Go gets `*int32`; `nil` means "no filter". The `::int` cast tells sqlc the type.
+  - **`sqlc.embed(p), sqlc.embed(c)`**: the row struct is `{Product Product; Category Category}`, reusing the model structs instead of a flat list of `ProductName`, `CategoryName`, … columns.
+  - **`LIKE … ESCAPE '\'`**: the service escapes `\ % _` in the search text, so a user typing `%` searches for a literal percent sign.
+  - **`= ANY(sqlc.arg('order_ids')::int[])`**: loads the items of many orders in one query. That's the N+1 fix for Day 4 (1 query for orders + 1 for all items, instead of 1 + N).
+  - **`:copyfrom`**: bulk insert with Postgres COPY, one round-trip for all order items.
+  - **`:execrows`**: returns the affected row count, so a service can tell "updated" from "no such row" without a second query.
+  - **`:one … RETURNING id`**: insert and get the generated identity in one statement.
+  - **`LEFT JOIN users`** in `AdminListOrders`: `orders.user_id` has no FK, so the user may be missing. The label falls back FullName → Email → UserId with `COALESCE(NULLIF(btrim(...), ''), ...)`.
+  - **`pg_advisory_xact_lock`**: if two store instances start together, the second waits for the first to finish seeding. The lock is released at COMMIT or ROLLBACK.
+- Make targets: `make sqlc` (generate) and `make sqlc-check` (`sqlc diff` fails if the generated code is stale; `sqlc vet` runs sqlc's lint rules).
+- Dependency: `github.com/shopspring/decimal`.
+
+**Where:** [sqlc.yaml](../sqlc.yaml), [internal/db/queries/](../internal/db/queries/), generated [internal/db/sqlc/](../internal/db/sqlc/) (never edit by hand), [Makefile](../Makefile)
+
+**Read**
+- sqlc docs: "Getting started with PostgreSQL", "Query annotations" (`:one :many :exec :execrows :copyfrom`), "Macros" (`sqlc.arg`, `sqlc.narg`, `sqlc.embed`), "Overriding types", "Configuration" (`emit_*` options, `rename`)
+- Postgres docs: "Pattern Matching" (`LIKE` and `ESCAPE`), "Advisory Locks", `= ANY(array)`
+- Open `internal/db/sqlc/catalog.sql.go` and compare `ListProductsRow` with the SQL: that's what `sqlc.embed` produces.
+
+**Check**
+- `make sqlc && go build ./...`
+- `make sqlc-check`: no diff.
+- `make check`: still green.
+- The tricky queries (`ListProducts` with NULL filters, `AdminListOrders`, `= ANY`, `SumOrderTotals`) were run by hand in psql against the migrated database, and all execute.
+
+---
+
+## Step 2: `db.MapError` and password hashing
+
+**What we need**
+- **`db.ErrNotFound` / `db.ErrDuplicate`**: sentinels so services can say `errors.Is(err, db.ErrNotFound)` without importing pgx. The driver stays inside the data layer.
+- **`db.MapError(err)`**:
+  - `pgx.ErrNoRows` → `ErrNotFound`.
+  - `*pgconn.PgError` with SQLSTATE `23505` (unique violation) → `ErrDuplicate`.
+  - Anything else is returned unchanged, and `nil` stays `nil`.
+  - It wraps with `fmt.Errorf("%w: %w", sentinel, err)`. Since Go 1.20 an error can wrap **two** errors, so `errors.Is(err, db.ErrDuplicate)` is true **and** `errors.As(err, &pgErr)` still reaches the constraint name. The log line keeps the real cause.
+- **`identity.HashPassword` / `VerifyPassword`**: argon2id, stored as a PHC string:
+  `$argon2id$v=19$m=65536,t=3,p=4$<salt b64>$<key b64>`
+  - Defaults: RFC 9106 §4's second recommended option (64 MiB, t=3, p=4), a 16-byte random salt and a 32-byte key.
+  - **The parameters travel with the hash.** Verify uses the stored `m,t,p`, salt length and key length, not the current defaults. That means the defaults can be raised later and old hashes still verify. A test hashes with cheap parameters to prove it.
+  - **Parse strictly and with bounds.** A hash comes from the database, so treat it as input. Without an upper bound, a tampered row with `m=4194304` would make a single login allocate 4 GiB. The limits are m ≤ 256 MiB, t ≤ 10, 1 ≤ p ≤ 16, m ≥ 8·p (an argon2 rule), a salt of 8–64 bytes and a key of 16–64 bytes. Fields must appear in the exact order with nothing extra, and base64 must be unpadded and strict.
+  - **Constant-time compare** (`subtle.ConstantTimeCompare`): `bytes.Equal` returns at the first differing byte, which leaks timing.
+  - Results: a wrong password is `(false, nil)`. A malformed hash is `(false, err)` wrapping `ErrInvalidHash`. The service will treat both as "invalid credentials" but log the second, since it means bad data.
+- **`identity.NewSecurityStamp()`**: base32 of 20 random bytes (32 characters, no padding), like ASP.NET Identity. Day 3 puts it in the auth ticket. Changing the stamp invalidates old cookies.
+- **Why argon2id and not C#'s PBKDF2**: argon2id is memory-hard, so GPU and ASIC attacks cost far more. It is OWASP's first choice. The C# Identity v3 byte format would only matter if we had to read hashes from the old database, and we don't (decided in the plan).
+- Dependency: `golang.org/x/crypto` moves from indirect to direct.
+
+**Where:** [internal/db/errors.go](../internal/db/errors.go), [internal/db/errors_test.go](../internal/db/errors_test.go), [internal/identity/password.go](../internal/identity/password.go), [internal/identity/password_test.go](../internal/identity/password_test.go)
+
+**Read**
+- Go blog "Working with Errors in Go 1.13", plus the Go 1.20 release notes on multiple `%w`. `errors.Is` / `errors.As` walk both branches.
+- Postgres appendix "PostgreSQL Error Codes" (class 23: integrity constraint violation).
+- RFC 9106 §4 "Parameter Choice"; OWASP Password Storage Cheat Sheet (argon2id section).
+- The PHC string format spec (`github.com/P-H-C/phc-string-format`).
+- `golang.org/x/crypto/argon2` docs: `IDKey`, and why memory is in KiB.
+- `crypto/subtle.ConstantTimeCompare`.
+
+**Check**
+- `go test -race ./internal/db/ ./internal/identity/ -v`:
+  - `TestMapError`: nil, no rows (plain and wrapped), unique violation (plain and wrapped), other errors passed through.
+  - `TestMapErrorKeepsPgError`: `errors.As` still finds the constraint name.
+  - `TestHashAndVerify`: a round trip, a wrong password, a different case, an empty password, a trailing space.
+  - `TestHashUsesRandomSalt`: two hashes of the same password differ.
+  - `TestVerifyReadsParamsFromHash`: cheap stored parameters still verify.
+  - `TestVerifyRejectsMalformedHashes`: argon2i/argon2d/bcrypt/C# v3 shapes, a wrong version, missing or extra fields, reordered parameters, overflowing or oversized values (`m=4194304` is refused instantly and never allocated), a short salt or key, padded base64.
+  - `TestNewSecurityStamp`: 32 characters, no `=`, random.
+- `make check`: green. The identity tests take about 2 s under `-race`, because each real hash uses 64 MiB.
+
+---
+
+## Step 3: idempotent seeding
+
+**What we need**
+- **`db.Seed(ctx, pool, logger, hashPassword, newSecurityStamp)`**, called by `cmd/store` right after `db.Migrate` and on every startup. Only the store seeds; the admin binary doesn't (as in C#, where only Web calls `DbSeeder`).
+- **Each part is skipped if it already exists**, so running it again is a no-op:
+  - categories: only if the table is empty (`AnyCategories`)
+  - products: only if the table is empty (`AnyProducts`)
+  - demo user: only if no user has `DEMO@SIMPLESTORE.LOCAL` as normalized email
+- **The data is copied from C# `DbSeeder.cs`**: 4 categories, 10 products, in the same order, with the same image paths. On a fresh database the ids are 1..4 and 1..10.
+  - Prices are written as strings and parsed with `decimal.RequireFromString`. A float literal like `199.99` can't be stored exactly in binary.
+  - Products find their category **by name** (`GetCategoryIDByName`), not by the id we got back when inserting categories. The categories may come from an earlier run, as in C#'s `Categories.FirstAsync(c => c.Name == ...)`.
+- **Demo user**: `demo@simplestore.local` / `Demo123!`, full name "Demo User", `EmailConfirmed = true`.
+  - The user name is the email, and both are normalized with `strings.ToUpper` (Identity's `ToUpperInvariant`).
+  - The id and concurrency stamp are UUID v4 (Identity uses `Guid.NewGuid().ToString()`). Go 1.27 has a standard-library `uuid` package, so no new dependency.
+  - The password is hashed only when the user is actually inserted. argon2id costs 64 MiB per hash, and we don't want to pay that on every startup.
+- **Concurrency: one transaction plus `pg_advisory_xact_lock`**:
+  - "check, then insert" is a race. Two stores starting together could both see empty tables and insert twice.
+  - The first statement in the transaction takes the advisory lock, so a second seeder **blocks** there.
+  - When the first commits, the second goes on, sees the committed rows (READ COMMITTED takes a new snapshot per statement), and skips everything.
+  - The `xact` variant releases the lock automatically at COMMIT or ROLLBACK, even if the process crashes. Nothing to unlock by hand.
+  - `defer tx.Rollback(ctx)` does nothing after a successful Commit, and on any error it undoes partial work. Seeding is all or nothing.
+- **Why the password functions are parameters** (`func(string) (string, error)` and `func() (string, error)`): `identity` will import `db` (sentinels, sqlc), so `db` can't import `identity` without an import cycle. The bottom layer gets the behaviour passed in, and `cmd/store` (the composition root) wires `identity.HashPassword` and `identity.NewSecurityStamp`.
+  - The plan passed only `hashPassword`. The security stamp is passed the same way, so the stamp format lives in one place.
+
+**Where:** [internal/db/seed.go](../internal/db/seed.go), [internal/db/seed_test.go](../internal/db/seed_test.go), [cmd/store/main.go](../cmd/store/main.go)
+
+**Read**
+- The C# original: `src/SimpleStore.Data/DbSeeder.cs` in the old repo.
+- Postgres docs: "Advisory Locks" (session vs transaction level), `pg_advisory_xact_lock`, "Transaction Isolation" (Read Committed).
+- pgx: `pool.Begin`, `pgx.Tx`, and sqlc's `New(tx)` (the generated `DBTX` interface accepts a pool or a transaction).
+- Go 1.27 `uuid` package docs: `NewV4` vs `NewV7`.
+
+**Check**
+- `go test ./internal/db/`: `TestSeedData` checks the static tables (4 / 10, no duplicates, every product's category exists, prices parse with ≤ 2 decimals, stock > 0).
+- `make db-reset`, then start the store, stop it, and start it again. The first run logs `categories inserted count=4`, `products inserted count=10`, `demo user created`. With `LOG_LEVEL=debug`, the second run logs three `… exists, skipping` lines.
+- `make db-psql`:
+  ```sql
+  SELECT (SELECT count(*) FROM categories), (SELECT count(*) FROM products), (SELECT count(*) FROM users);
+  -- 4 | 10 | 1
+  SELECT user_name, normalized_email, email_confirmed, left(password_hash, 31) FROM users;
+  -- demo@simplestore.local | DEMO@SIMPLESTORE.LOCAL | t | $argon2id$v=19$m=65536,t=3,p=4$
+  ```
+- The lock, tested for real: empty the tables, hold the lock in psql
+  (`BEGIN; SELECT pg_advisory_xact_lock(7243001); SELECT pg_sleep(3); COMMIT;`),
+  and start two stores while it's held. Both wait. When psql commits, one inserts and the other logs "exists, skipping". The result is still 4 / 10 / 1, with product ids 1..10.
+- `make check`: green.
+
+---
+
+## Step 4: the catalog service
+
+**What we need**
+- A service package with the C# `CatalogService` rules and **no** HTTP, gin or JSON. This is the reference slice: every later service (cart, identity, order, admin) copies its shape.
+- **`model.go`**: `Category`, `Product` (with `CategoryID` **and** `Category CategoryRef{ID, Name}`, matching the API contract `categoryId` + `category:{id,name}`), and `Filter{CategoryID *int32; Search string}`. There are no JSON tags, because the handler's DTOs own the wire format.
+- **`errors.go`**: `ErrProductNotFound`. `storeapi` maps it to 404 in Step 6.
+- **`service.go`**:
+  - **`Repository` interface declared by the consumer.** It lists just the three sqlc methods the service uses, and `*sqlcdb.Queries` satisfies it without any adapter. The service doesn't know about pools or transactions, and tests pass a fake. A compile-time line `var _ Repository = (*sqlcdb.Queries)(nil)` in the test fails the build if regenerated sqlc code stops matching.
+  - **`ListProducts(ctx, Filter)`**: the search rule lives **here**, because it is a business rule and not SQL or HTTP:
+    - C# says `if (!string.IsNullOrWhiteSpace(searchTerm)) … Name.Contains(searchTerm) || Description.Contains(searchTerm)`.
+    - So a blank or whitespace-only search means **no filter** (`nil` → `sqlc.narg` is NULL).
+    - Any other search is used **as typed, untrimmed**: `" Watch "` searches for the spaces too.
+    - `Contains` is a **literal** substring, but in `LIKE`, `%` and `_` are wildcards. So we escape `\` → `\\`, `%` → `\%`, `_` → `\_`, wrap the result in `%…%`, and the query says `ESCAPE '\'`. `strings.NewReplacer` does all three in **one pass**, so the backslashes it adds are never escaped again.
+    - Case-sensitive, like Npgsql's translation of `Contains` (`LIKE`, not `ILIKE`).
+  - **`GetProduct`**: `db.MapError` and then `errors.Is(err, db.ErrNotFound)` → `ErrProductNotFound`. Any other error is wrapped with context and passed on unchanged (it becomes a 500 in the handler).
+  - **Row → model** (`toProduct`): the `sqlc.embed` row `{Product, Category}` becomes one `Product`. The category's description isn't copied, because the contract doesn't expose it.
+  - Lists are built with `make([]T, len(rows))`, so an empty result is `[]` and never `nil`. JSON would turn `nil` into `null`.
+
+**Where:** [internal/catalog/model.go](../internal/catalog/model.go), [internal/catalog/errors.go](../internal/catalog/errors.go), [internal/catalog/service.go](../internal/catalog/service.go), [internal/catalog/service_test.go](../internal/catalog/service_test.go)
+
+**Read**
+- Go wiki "CodeReviewComments" → *Interfaces*: "Go interfaces generally belong in the package that uses values of the interface type."
+- Postgres "Pattern Matching" → `LIKE` and the `ESCAPE` clause.
+- `strings.NewReplacer` docs: replacements happen in one pass, in argument order, without overlapping.
+- The C# original: `src/SimpleStore.Web/Services/CatalogService.cs`.
+- `shopspring/decimal`: why to compare with `Equal` and not `==` (the test helper `equalProduct` shows it).
+
+**Check**
+- `go test -race ./internal/catalog/ -v`:
+  - `TestListProductsSearchPattern`: empty, spaces, tabs → nil; `Smart` → `%Smart%`; `" Watch "` kept untrimmed; `%`, `_`, `\` and `\%` escaped; lowercase kept as typed.
+  - `TestListProductsPassesCategoryID`: nil passes as nil, 3 passes as 3.
+  - `TestListProductsMapsRows`: an embed row becomes a model with `CategoryRef`.
+  - `TestListsAreNeverNil`: a nil repo slice comes back as `[]`.
+  - `TestGetProduct`: found; `pgx.ErrNoRows` (plain or wrapped) → `ErrProductNotFound`; any other error passes through and is **not** turned into not-found.
+  - `TestListErrorsPassThrough`.
+- The patterns the service builds, run against the seeded database (`make db-psql`):
+  ```sql
+  SELECT count(*) FROM products WHERE name LIKE '%Smart%' ESCAPE '\' OR description LIKE '%Smart%' ESCAPE '\';  -- 2
+  -- '%\%%' → 0 (no literal percent)   '%\_%' → 0   '% Watch%' → 1   '%T-Shirt%' → 1
+  ```
+- `make check`: green.

@@ -11,6 +11,7 @@ import (
 	"github.com/gin-gonic/gin"
 	"github.com/quockhanhcao/simple_store/internal/config"
 	"github.com/quockhanhcao/simple_store/internal/db"
+	"github.com/quockhanhcao/simple_store/internal/identity"
 	"github.com/quockhanhcao/simple_store/internal/platform"
 	"github.com/quockhanhcao/simple_store/internal/storeapi"
 )
@@ -41,6 +42,9 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 	}
 	defer pool.Close()
 	if err := db.Migrate(ctx, pool, logger); err != nil {
+		return err
+	}
+	if err := db.Seed(ctx, pool, logger, identity.HashPassword, identity.NewSecurityStamp); err != nil {
 		return err
 	}
 
