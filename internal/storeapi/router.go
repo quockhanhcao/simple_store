@@ -1,17 +1,23 @@
 package storeapi
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"strings"
 
 	"github.com/gin-gonic/gin"
+	"github.com/quockhanhcao/simple_store/internal/catalog"
 	"github.com/quockhanhcao/simple_store/internal/config"
 	"github.com/quockhanhcao/simple_store/internal/httpx"
 	"github.com/quockhanhcao/simple_store/web"
 )
 
-func NewRouter(logger *slog.Logger, cfg *config.Config) http.Handler {
+type Deps struct {
+	Catalog catalogService
+}
+
+func NewRouter(logger *slog.Logger, cfg *config.Config, deps Deps) http.Handler {
 	r := gin.New()
 	r.HandleMethodNotAllowed = true
 	r.ContextWithFallback = true
@@ -37,12 +43,17 @@ func NewRouter(logger *slog.Logger, cfg *config.Config) http.Handler {
 	}
 
 	api := r.Group("/api/v1", httpx.MaxBody(1<<20)) // 1 MB request bodies
-	_ = api                                         // Day 2: register the routes here
+	(&catalogHandler{svc: deps.Catalog}).register(api)
 
 	return r
 }
 
+// mapError turns service sentinels into responses. Anything it doesn't know is a 500.
 func mapError(err error) *httpx.APIError {
+	switch {
+	case errors.Is(err, catalog.ErrProductNotFound):
+		return httpx.ErrNotFound
+	}
 	return nil
 }
 

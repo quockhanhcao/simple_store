@@ -285,3 +285,58 @@ Every step lists **what we need**, **where it is**, **what to read**, and **how 
   - `TestBindJSON_NoBody`, `TestWireName`, `TestRangeMessage`.
   - `TestMoneyMarshal` (`100` → `100.00`, rounding, negatives), `TestMoneyInStruct` (`{"price":19.90,"total":5.00,"none":null}`), `TestMoneyUnmarshal`, `TestMoneyUnmarshalNullKeepsValue`.
 - `make check`: green.
+
+---
+
+## Step 6: the catalog routes
+
+**What we need**
+- **The handler layer of the reference slice**: bind → call the service with `c.Request.Context()` → map model → DTO → `c.JSON`. Errors only go to `httpx.Abort`, and `ErrorHandler` + `mapError` decide the status.
+- **`dto.go`**: `categoryDTO`, `productDTO` and `categoryRefDTO` own the wire format (camelCase tags, `httpx.Money` for the price). `toCategoryDTOs` and `toProductDTOs` use `make([]T, len(in))`, so the JSON is `[]` even if a service ever returns a nil slice. The service already guarantees that, and the handler guarantees it again because the contract lives here.
+- **`catalog.go`**:
+  - **`catalogService` interface, declared by the consumer.** The handler needs three methods, and `*catalog.Service` fits as is. A compile-time `var _ catalogService = (*catalog.Service)(nil)` in the test keeps them in step.
+  - `catalogHandler{svc}` with `register(g *gin.RouterGroup)`: `GET /categories`, `GET /products`, `GET /products/:id`.
+  - `listProductsQuery` has `CategoryID *int32` (form `categoryId`) and `Search string` (form `search`). The pointer is what makes "no filter" different from 0.
+  - `productURI` has `ID int32` (uri `id`) with **no** `binding:"required"`. `required` fails on 0, so `/products/0` would be a 422. C# gives a 404 (no product has id 0), and so do we.
+- **The empty `categoryId` quirk** (checked in gin 1.12's `binding/form_mapping.go`):
+  - gin **trims** the value (`strings.TrimSpace`) and then turns an empty int into `"0"`. So `?categoryId=` and `?categoryId=%20` both bind as a **pointer to 0**, which would filter on category 0 and return `[]`.
+  - C# model binding makes an empty value `null` for an `int?`, which means "no filter".
+  - So the handler sets `CategoryID = nil` when `strings.TrimSpace(c.Query("categoryId")) == ""`. `?categoryId=0` stays a real filter on 0 (→ `[]`), as in C#.
+  - Because of the trimming, `?categoryId=%203%20` is 3, as C#'s `Int32Converter` would parse it.
+  - `?categoryId=abc` and overflow (`3000000000` doesn't fit in `int32`) are `strconv.NumError`s → 400 from the binder. The service is never called.
+- **`mapError`**: `catalog.ErrProductNotFound` → `httpx.ErrNotFound` (404, `not_found`). Every service sentinel added later gets a `case` here. Anything unknown returns `nil`, so it becomes a 500 and its text stays in the log.
+- **`NewRouter(logger, cfg, Deps)`**: `Deps{Catalog catalogService}` holds the services. `cmd/store` is the composition root: `sqlcdb.New(pool)` → `catalog.NewService(queries)` → `Deps`. Tests pass a fake. `router_test.go` passes `Deps{Catalog: &fakeCatalog{}}`.
+
+**Where:** [internal/storeapi/dto.go](../internal/storeapi/dto.go), [internal/storeapi/catalog.go](../internal/storeapi/catalog.go), [internal/storeapi/catalog_test.go](../internal/storeapi/catalog_test.go), [internal/storeapi/router.go](../internal/storeapi/router.go), [internal/storeapi/router_test.go](../internal/storeapi/router_test.go), [cmd/store/main.go](../cmd/store/main.go)
+
+**Read**
+- gin docs: "Bind Query String or Post Data" and "Bind Uri". gin source `binding/form_mapping.go` (`setByForm`, `setIntField`: the `TrimSpace` and `"" → "0"` lines).
+- go-playground/validator: why `required` fails on the zero value.
+- The C# originals: `CatalogController.cs` (`Index(int? categoryId, string? searchTerm)`, `Details(int id)` → `NotFound()`).
+- `encoding/json`: a nil slice marshals to `null`, and an empty slice to `[]`.
+
+**Check**
+- `go test -race ./internal/storeapi/ -v`:
+  - `TestListCategories`: the exact JSON.
+  - `TestEmptyListsAreArrays`: a nil service slice → `[]` on both list routes.
+  - `TestListProductsBody`: the exact JSON, with `"price":1299.99` and `"price":45.00` as numbers, `imageUrl`, `categoryId`, `category:{id,name}`.
+  - `TestListProductsQuery`: what the service receives. No query → nil/""; `categoryId=3&search=Smart`; empty and blank `categoryId` → nil; `categoryId=0` → 0; `" Watch "` untrimmed; `%` as typed; trimmed `" 3 "` → 3; `abc` and overflow → 400 with the service not called.
+  - `TestGetProduct`: 200; 999 → 404 `not_found`; 0 → 404, not 422; `abc` and overflow → 400 (service not called); a service error → 500 `internal` with no leak.
+  - `TestListErrorsAre500`.
+- Against the seeded database (`make db-up && make run-store`):
+  ```sh
+  B=localhost:5200/api/v1
+  curl -s $B/categories | jq length                      # 4
+  curl -s $B/products | jq length                        # 10
+  curl -s "$B/products?search=Smart" | jq length         # 2  (Smartphone Pro, Smart Watch)
+  curl -s "$B/products?search=%25" | jq length           # 0  (a literal %)
+  curl -s "$B/products?search=%20" | jq length           # 10 (blank → no filter)
+  curl -s "$B/products?categoryId=1" | jq length         # 4
+  curl -s "$B/products?categoryId=" | jq length          # 10
+  curl -si "$B/products?categoryId=abc"                  # 400 bad_request
+  curl -si $B/products/abc                               # 400 bad_request
+  curl -si $B/products/999                               # 404 {"error":{"code":"not_found",...}}
+  curl -s $B/products/1                                  # "price":199.99, "category":{"id":1,"name":"Electronics"}
+  ```
+  All of these were run, and each gave the result shown.
+- `make check`: green.

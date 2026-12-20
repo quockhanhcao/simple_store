@@ -9,8 +9,10 @@ import (
 	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"github.com/quockhanhcao/simple_store/internal/catalog"
 	"github.com/quockhanhcao/simple_store/internal/config"
 	"github.com/quockhanhcao/simple_store/internal/db"
+	sqlcdb "github.com/quockhanhcao/simple_store/internal/db/sqlc"
 	"github.com/quockhanhcao/simple_store/internal/identity"
 	"github.com/quockhanhcao/simple_store/internal/platform"
 	"github.com/quockhanhcao/simple_store/internal/storeapi"
@@ -48,6 +50,9 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 		return err
 	}
 
-	router := storeapi.NewRouter(logger, cfg)
+	queries := sqlcdb.New(pool)
+	router := storeapi.NewRouter(logger, cfg, storeapi.Deps{
+		Catalog: catalog.NewService(queries),
+	})
 	return platform.Serve(ctx, logger, cfg.StoreAddr, router)
 }

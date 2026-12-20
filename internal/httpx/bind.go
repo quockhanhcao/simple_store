@@ -129,7 +129,9 @@ func jsonPath(field string) string {
 	var b strings.Builder
 	for i, seg := range strings.Split(field, ".") {
 		if _, err := strconv.Atoi(seg); err == nil && i > 0 {
-			b.WriteString("[");b.WriteString(seg);b.WriteString("]")
+			b.WriteString("[")
+			b.WriteString(seg)
+			b.WriteString("]")
 			continue
 		}
 		if i > 0 {

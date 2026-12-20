@@ -20,8 +20,8 @@ func TestMain(m *testing.M) {
 
 func TestRouter(t *testing.T) {
 	t.Parallel()
-	dev := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Development"})
-	prod := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Production"})
+	dev := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Development"}, Deps{Catalog: &fakeCatalog{}})
+	prod := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Production"}, Deps{Catalog: &fakeCatalog{}})
 
 	tests := []struct {
 		name         string
