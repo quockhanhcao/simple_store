@@ -4,8 +4,6 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
-	"io"
-	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -13,7 +11,6 @@ import (
 	"testing"
 
 	"github.com/quockhanhcao/simple_store/internal/catalog"
-	"github.com/quockhanhcao/simple_store/internal/config"
 	"github.com/shopspring/decimal"
 )
 
@@ -77,7 +74,7 @@ var (
 
 func newCatalogRouter(t *testing.T, svc *fakeCatalog) http.Handler {
 	t.Helper()
-	return NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Production"}, Deps{Catalog: svc})
+	return newTestRouter("Production", Deps{Catalog: svc})
 }
 
 func get(h http.Handler, path string) *httptest.ResponseRecorder {

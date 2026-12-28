@@ -9,6 +9,7 @@ import (
 	"syscall"
 
 	"github.com/gin-gonic/gin"
+	"github.com/quockhanhcao/simple_store/internal/cart"
 	"github.com/quockhanhcao/simple_store/internal/catalog"
 	"github.com/quockhanhcao/simple_store/internal/config"
 	"github.com/quockhanhcao/simple_store/internal/db"
@@ -51,8 +52,11 @@ func run(ctx context.Context, getenv func(string) string, stdout io.Writer) erro
 	}
 
 	queries := sqlcdb.New(pool)
+	catalogSvc := catalog.NewService(queries)
 	router := storeapi.NewRouter(logger, cfg, storeapi.Deps{
-		Catalog: catalog.NewService(queries),
+		Catalog:  catalogSvc,
+		Cart:     cart.NewService(catalogSvc),
+		Sessions: storeapi.NewSessionManager(nil), // in memory: a restart empties every cart
 	})
 	return platform.Serve(ctx, logger, cfg.StoreAddr, router)
 }

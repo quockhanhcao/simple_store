@@ -1,6 +1,7 @@
 package storeapi
 
 import (
+	"github.com/quockhanhcao/simple_store/internal/cart"
 	"github.com/quockhanhcao/simple_store/internal/catalog"
 	"github.com/quockhanhcao/simple_store/internal/httpx"
 )
@@ -54,4 +55,35 @@ func toProductDTOs(ps []catalog.Product) []productDTO {
 		out[i] = toProductDTO(p)
 	}
 	return out
+}
+
+type cartItemDTO struct {
+	ProductID   int32       `json:"productId"`
+	ProductName string      `json:"productName"`
+	UnitPrice   httpx.Money `json:"unitPrice"`
+	Quantity    int32       `json:"quantity"`
+	ImageURL    string      `json:"imageUrl"`
+	TotalPrice  httpx.Money `json:"totalPrice"`
+}
+
+type cartDTO struct {
+	Items []cartItemDTO `json:"items"`
+	Count int64         `json:"count"`
+	Total httpx.Money   `json:"total"`
+}
+
+func toCartDTO(c cart.Cart) cartDTO {
+	items := c.Items()
+	out := make([]cartItemDTO, len(items))
+	for i, it := range items {
+		out[i] = cartItemDTO{
+			ProductID:   it.ProductID,
+			ProductName: it.ProductName,
+			UnitPrice:   httpx.Money(it.UnitPrice),
+			Quantity:    it.Quantity,
+			ImageURL:    it.ImageURL,
+			TotalPrice:  httpx.Money(it.TotalPrice()),
+		}
+	}
+	return cartDTO{Items: out, Count: c.Count(), Total: httpx.Money(c.Total())}
 }

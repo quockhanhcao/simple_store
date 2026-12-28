@@ -340,3 +340,105 @@ Every step lists **what we need**, **where it is**, **what to read**, and **how 
   ```
   All of these were run, and each gave the result shown.
 - `make check`: green.
+
+---
+
+## Step 7: the cart domain
+
+**What we need**
+- The C# `CartService` rules with **no** session, HTTP or JSON. Like the master plan says, they come in two pieces: pure logic (`cart.Cart`) and the one rule that needs I/O (`cart.Service.Add`).
+- **`cart.go`**:
+  - `Item{ProductID, ProductName, UnitPrice, Quantity, ImageURL}` and `TotalPrice()` = UnitPrice × Quantity. It is computed every time, never stored, so it can't drift from the quantity.
+  - `Cart` holds an **unexported** `items []Item`. **Value semantics:** `Add`, `Update` and `Remove` clone the slice and return a new `Cart`, and the receiver is never changed. `New(items...)` and `Items()` copy too. So a caller can't change a cart through a slice it got back, and two carts never share a backing array. The zero `Cart` is an empty cart, and `Items()` is never `nil`.
+  - `Add(item)`: if the product is already in the cart, only `item.Quantity` is added. The line keeps its first name and price. Otherwise the item is appended. The quantity is **not checked** (0 and negative values go in as given). int32 overflow wraps, like C#'s unchecked `+=`.
+  - `Update(id, qty)`: a quantity ≤ 0 removes the line, and an unknown id is a no-op (C# `UpdateQuantityAsync`).
+  - `Remove(id)`: `slices.DeleteFunc`, the same as C#'s `RemoveAll`.
+  - `Count()` is the **sum of the quantities**, not the number of lines. It's an `int64`, because C#'s LINQ `Sum` on `int` throws on overflow and a Go `int32` would wrap. `Total()` is the sum of `TotalPrice` in `decimal`.
+- **`service.go`**:
+  - `ProductLookup` interface, declared by the consumer: `GetProduct(ctx, id) (catalog.Product, error)`. `*catalog.Service` already fits it, so there's no new SQL and no adapter. `cart` depends on `catalog`'s model and sentinel, but never the other way round.
+  - `Add(ctx, c, productID, qty) (Cart, error)`, with the three C# branches:
+    - **Already in the cart:** add the quantity, with **no lookup**. So a product that was deleted or repriced since isn't noticed.
+    - **`catalog.ErrProductNotFound`:** the cart comes back unchanged, and the error is **nil**. The handler still says "Item added to cart!".
+    - **Otherwise:** a line is added at the product's **current** price. That price stays in the cart, and Day 4's checkout uses it (stale prices, quirk 2).
+  - Any other lookup error is wrapped and returned, and becomes a 500.
+
+**Where:** [internal/cart/cart.go](../internal/cart/cart.go), [internal/cart/service.go](../internal/cart/service.go), [internal/cart/cart_test.go](../internal/cart/cart_test.go), [internal/cart/service_test.go](../internal/cart/service_test.go)
+
+**Read**
+- The C# originals: `src/SimpleStore.Web/Services/CartService.cs` and `CartItem.cs`.
+- The `slices` package docs: `Clone`, `IndexFunc`, `DeleteFunc`. `DeleteFunc` works in place, which is why it runs on a clone.
+- Go blog "Go Slices: usage and internals": why `append` on a shared slice can write into another slice's array.
+- C# spec, "checked and unchecked": `+=` on `int` wraps by default, but LINQ `Sum` is checked.
+
+**Check**
+- `go test -race ./internal/cart/ -v`:
+  - `TestZeroValueIsEmpty`.
+  - `TestAdd`: a new product goes last; an existing one adds to its quantity; 0 and negative quantities aren't checked; `MaxInt32 + 1` wraps.
+  - `TestAddKeepsTheFirstPrice`.
+  - `TestUpdate`: set, 0 and negative remove, an unknown id is a no-op (also with 0).
+  - `TestRemove`, and `TestCountAndTotal`: 3 items (not 2 lines), `1389.99`, `3 × 0.10 = 0.30` exactly, no overflow at `2 × MaxInt32`.
+  - `TestValueSemantics`: no operation changes the receiver, and writing through a result's array doesn't reach the original.
+  - `TestServiceAddNewProduct` (one lookup, current price), `TestServiceAddExistingSkipsLookup` (a failing lookup is never called), `TestServiceAddMissingProduct` (unchanged, nil error), `TestServiceAddQuantityNotChecked`, `TestServiceAddLookupError` (wrapped, `errors.Is` works).
+- `make check`: green.
+
+---
+
+## Step 8: cart routes and sessions
+
+**What we need**
+- **`github.com/alexedwards/scs/v2`** (v2.9.0), the session manager with its in-memory store.
+- **`cartsession.go`**: all of the HTTP state lives here.
+  - **`NewSessionManager(store)`** holds C#'s `AddSession` settings: `IdleTimeout` 30 min, cookie `session`, `HttpOnly`, `SameSite=Lax`, `Persist=false` (a browser-session cookie with no `Expires`/`Max-Age`). `nil` means scs's memstore. Two settings differ from C#:
+    - scs needs an absolute `Lifetime`, and ASP.NET has none. It is set to 24 h, which only a session kept busy all day would ever hit.
+    - `Secure` is false, because C#'s default is "same as request" and the dev server is plain http.
+  - **`loadCart` / `saveCart`** store the cart as a JSON **string** under `shopping_cart`, the same as C#'s `session.SetString(CartKey, JsonSerializer.Serialize(items))`. `sessionCartItem` has PascalCase tags, because System.Text.Json's defaults keep property names. The computed `TotalPrice` is **written** too, as C# did, but on read it is **ignored**, and the total is recomputed from price × quantity.
+  - A missing key, `[]` and `null` all load as an empty cart. Corrupt JSON is an error (a 500), because only we write that key.
+- **`cart.go`** (handlers): `cartService` declared by the consumer, with only `Add`. `Update` and `Remove` are pure, so the handler calls them on the `cart.Cart` directly. The service never sees scs: the handler loads, calls, and saves.
+  - `GET /cart` → `{items, count, total}`, with every amount as `httpx.Money`. It never writes the session, so a browser that only looks at its empty cart gets **no cookie**, as in C#.
+  - `POST /cart/items` `{productId, quantity}`:
+    - `Quantity *int32`, so that absent (or `null`) means 1 and `0` stays 0.
+    - There are no binding rules: `{}` is product 0, which doesn't exist → nothing is added.
+    - It always answers `{"message":"Item added to cart!"}`.
+  - `PUT /cart/items/:productId` `{quantity}`: a missing `quantity` is 0 and **removes** the item, as C# binds a missing `int` as 0. Returns the cart.
+  - `DELETE /cart/items/:productId` → the cart.
+  - The URI id has no `required` (the Step 6 lesson). A non-int, overflow, an empty body, bad JSON or an unknown field are all 400 from the binder, and the session isn't touched.
+  - The mutating routes save **even when nothing changed** (`change` helper), as C# called `SaveCartToSession` unconditionally.
+- **`dto.go`**: `cartDTO` and `cartItemDTO` (camelCase, the contract in master plan §3), plus `toCartDTO`. `items` is `[]`, never `null`.
+- **`router.go`**: `Deps` gains `Cart` and `Sessions`, and `NewRouter` returns **`deps.Sessions.LoadAndSave(r)`**. scs wraps the whole engine: it loads the session from the cookie before gin runs, puts it in `r.Context()`, and writes `Set-Cookie` when the response starts, but only if a handler changed the session. It also adds `Vary: Cookie`.
+- **`cmd/store`**: `catalogSvc` is built once and used twice: by `Deps.Catalog` and by `cart.NewService(catalogSvc)`. The session manager is `storeapi.NewSessionManager(nil)`.
+- **Tests**: `router_test.go` gains `newTestRouter(env, Deps)`. It fills in a fake catalog, the **real** `cart.Service` on top of it, and a fresh memstore per router, so tests never share sessions. The catalog tests now use it too. The cart tests drive the real scs through a small `client` that sends the `session` cookie back, like a browser.
+
+**Where:** [internal/storeapi/cartsession.go](../internal/storeapi/cartsession.go), [internal/storeapi/cart.go](../internal/storeapi/cart.go), [internal/storeapi/dto.go](../internal/storeapi/dto.go), [internal/storeapi/router.go](../internal/storeapi/router.go), [internal/storeapi/cart_test.go](../internal/storeapi/cart_test.go), [internal/storeapi/cartsession_test.go](../internal/storeapi/cartsession_test.go), [internal/storeapi/router_test.go](../internal/storeapi/router_test.go), [cmd/store/main.go](../cmd/store/main.go)
+
+**Read**
+- scs README: "Configuring session behavior" (`IdleTimeout`, `Lifetime`, `Cookie.Persist`) and "Using with other routers". scs source: `LoadAndSave` and `sessionResponseWriter` in `session.go`. They show why the cookie has to be written before the first byte of the body.
+- ASP.NET Core docs, "Session and state management": `IdleTimeout`, and that the session cookie is only sent once the session has been written.
+- The C# originals: `CartController.cs` (`Add(int productId, int quantity = 1)`) and `Program.cs` (`AddSession`).
+- MDN, `Set-Cookie`: what `HttpOnly`, `SameSite=Lax` and a cookie with no `Expires`/`Max-Age` mean.
+
+**Check**
+- `go test -race ./internal/storeapi/ -v`:
+  - `TestCartFlow`: an empty GET sets no cookie; add (default 1), add 2, add to an existing line, add 999 ("added", nothing changes); the exact JSON with `count 5`, `total 3989.97`; PUT 5, PUT an unknown id, PUT 0 removes; DELETE an unknown id, then DELETE → empty.
+  - `TestCartQuirks`: `{}` adds nothing; quantity 0 and -2 are stored; `null` means 1; a PUT with `{}` removes.
+  - `TestCartSessionCookie`: `HttpOnly`, `SameSite=Lax`, `Path=/`, no `Max-Age`/`Expires`, `Vary: Cookie`.
+  - `TestCartIsolationAndRestart`: a second browser has an empty cart, and a fresh memstore ignores the old cookie.
+  - `TestCartBadRequests`: 10 cases → 400 `bad_request`, and none of them starts a session.
+  - `TestCartLookupError`: 500 `internal` with no leak, and the cart unchanged. Adding to an existing line still works, because it does no lookup.
+  - `TestNewSessionManager`, `TestSaveCartFormat` (the exact PascalCase JSON, `[]` for empty), `TestLoadCart` (no key, `[]`, `null`, C# JSON with a wrong `TotalPrice` that gets recomputed, corrupt → error), `TestCartRoundTrip`.
+  - `TestRouter` now also checks that no non-cart route sets a cookie.
+- Against the seeded database (`make db-up && make run-store`):
+  ```sh
+  B=localhost:5200/api/v1; J='-H Content-Type:application/json'; rm -f jar
+  curl -s -c jar -b jar $B/cart                                        # {"items":[],"count":0,"total":0.00}, jar stays empty
+  curl -si -c jar -b jar $J -d '{"productId":1}' $B/cart/items          # 200, Set-Cookie: session=…; Path=/; HttpOnly; SameSite=Lax
+  curl -s -c jar -b jar $J -d '{"productId":3,"quantity":2}' $B/cart/items
+  curl -s -c jar -b jar $J -d '{"productId":999}' $B/cart/items         # {"message":"Item added to cart!"} anyway
+  curl -s -b jar $B/cart | jq '{count,total}'                           # 3, 3199.97 (199.99 + 2 × 1499.99)
+  curl -s -b jar -c jar -X PUT $J -d '{"quantity":0}' $B/cart/items/1   # count 2, only product 3 left
+  curl -s -b jar -c jar -X DELETE $B/cart/items/3                       # empty cart
+  curl -s -o /dev/null -w '%{http_code}\n' -b jar -X PUT $J -d '{"quantity":1}' $B/cart/items/abc   # 400
+  curl -s -b jar -c jar $J -d '{"productId":1}' $B/cart/items           # put something back, then restart the store
+  curl -s -b jar $B/cart                                                # after the restart: empty, the memstore is gone
+  ```
+  All of these were run, and each gave the result shown.
+- `make check`: green.

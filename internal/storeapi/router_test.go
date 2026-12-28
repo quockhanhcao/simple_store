@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/gin-gonic/gin"
+	"github.com/quockhanhcao/simple_store/internal/cart"
 	"github.com/quockhanhcao/simple_store/internal/config"
 )
 
@@ -20,8 +21,8 @@ func TestMain(m *testing.M) {
 
 func TestRouter(t *testing.T) {
 	t.Parallel()
-	dev := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Development"}, Deps{Catalog: &fakeCatalog{}})
-	prod := NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: "Production"}, Deps{Catalog: &fakeCatalog{}})
+	dev := newTestRouter("Development", Deps{})
+	prod := newTestRouter("Production", Deps{})
 
 	tests := []struct {
 		name         string
@@ -50,4 +51,21 @@ func TestRouter(t *testing.T) {
 			}
 		})
 	}
+}
+
+// newTestRouter fills in what deps leaves out: a fake catalog, the real cart service
+// on top of it, and a fresh in-memory session store (so tests never share sessions).
+func newTestRouter(env string, deps Deps) http.Handler {
+	if deps.Catalog == nil {
+		deps.Catalog = &fakeCatalog{}
+	}
+	if deps.Cart == nil {
+		if lookup, ok := deps.Catalog.(cart.ProductLookup); ok {
+			deps.Cart = cart.NewService(lookup)
+		}
+	}
+	if deps.Sessions == nil {
+		deps.Sessions = NewSessionManager(nil)
+	}
+	return NewRouter(slog.New(slog.NewTextHandler(io.Discard, nil)), &config.Config{Env: env}, deps)
 }

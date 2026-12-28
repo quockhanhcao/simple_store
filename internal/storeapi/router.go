@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"github.com/alexedwards/scs/v2"
 	"github.com/gin-gonic/gin"
 	"github.com/quockhanhcao/simple_store/internal/catalog"
 	"github.com/quockhanhcao/simple_store/internal/config"
@@ -13,8 +14,11 @@ import (
 	"github.com/quockhanhcao/simple_store/web"
 )
 
+// Deps is everything the router needs from outside; cmd/store builds it. All fields are required.
 type Deps struct {
-	Catalog catalogService
+	Catalog  catalogService
+	Cart     cartService
+	Sessions *scs.SessionManager // from NewSessionManager
 }
 
 func NewRouter(logger *slog.Logger, cfg *config.Config, deps Deps) http.Handler {
@@ -44,8 +48,11 @@ func NewRouter(logger *slog.Logger, cfg *config.Config, deps Deps) http.Handler 
 
 	api := r.Group("/api/v1", httpx.MaxBody(1<<20)) // 1 MB request bodies
 	(&catalogHandler{svc: deps.Catalog}).register(api)
+	(&cartHandler{svc: deps.Cart, sessions: deps.Sessions}).register(api)
 
-	return r
+	// scs wraps the whole engine: it loads the session before gin runs and writes the
+	// cookie when the response starts, but only if a handler changed the session.
+	return deps.Sessions.LoadAndSave(r)
 }
 
 // mapError turns service sentinels into responses. Anything it doesn't know is a 500.
